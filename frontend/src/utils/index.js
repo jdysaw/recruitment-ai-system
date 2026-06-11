@@ -33,3 +33,29 @@ export function debounce(fn, delay = 300) {
     timer = setTimeout(() => fn.apply(this, args), delay)
   }
 }
+
+// 节流函数：在指定时间窗口内最多执行一次
+// 用于图表切换、窗口 resize 等高频交互，避免频繁触发重排
+export function throttle(fn, delay = 50) {
+  let lastTime = 0
+  let timer = null
+  return function (...args) {
+    const now = Date.now()
+    const remaining = delay - (now - lastTime)
+    if (remaining <= 0) {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      lastTime = now
+      fn.apply(this, args)
+    } else if (!timer) {
+      // 保证最后一次调用也能被执行（trailing 调用）
+      timer = setTimeout(() => {
+        lastTime = Date.now()
+        timer = null
+        fn.apply(this, args)
+      }, remaining)
+    }
+  }
+}

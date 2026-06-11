@@ -189,6 +189,28 @@ async function sendMessage() {
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
+      // ===== requestAnimationFrame 合并 DOM 更新 =====
+      // 流式响应每个 chunk 只有几个字，如果每收到一次就更新 Vue 响应式数据，
+      // 会触发一次 DOM 重排。用 pendingBuffer 收集多个 chunk，
+      // 通过 requestAnimationFrame 在下一帧统一 flush 到 Vue 数据，
+      // 一次 paint 完成所有 chunk 的渲染，避免长回答渲染卡顿。
+      let pendingContent = ''
+      let rafId = null
+
+      function flushToVue() {
+        if (pendingContent) {
+          messages.value[msgIndex].content += pendingContent
+          pendingContent = ''
+          scrollToBottom()
+        }
+        rafId = null
+      }
+
+      function scheduleFlush() {
+        if (rafId === null) {
+          rafId = requestAnimationFrame(flushToVue)
+        }
+      }
 
       while (true) {
         const { done, value } = await reader.read()
@@ -203,19 +225,30 @@ async function sendMessage() {
           try {
             const chunk = JSON.parse(line.slice(6))
             if (chunk.type === 'text') {
-              messages.value[msgIndex].content += chunk.content
-              scrollToBottom()
+              // 只累加到缓冲区，不立即触发 Vue 更新
+              pendingContent += chunk.content
+              scheduleFlush()
             } else if (chunk.type === 'done') {
               if (chunk.session_id) {
                 agentSessionId.value = chunk.session_id
               }
-              // 流式结束，切换到 Markdown 渲染
+              // 流式结束，先立即 flush 残留内容，再切换到 Markdown 渲染
+              if (rafId !== null) {
+                cancelAnimationFrame(rafId)
+                rafId = null
+              }
+              flushToVue()
               messages.value[msgIndex].streaming = false
             }
           } catch { /* 忽略解析错误 */ }
         }
       }
-      // 兜底：确保 streaming 状态关闭
+      // 兜底：确保 streaming 状态关闭，并 flush 残留内容
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      flushToVue()
       if (messages.value[msgIndex].streaming) {
         messages.value[msgIndex].streaming = false
       }

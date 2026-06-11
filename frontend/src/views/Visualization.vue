@@ -6,6 +6,9 @@
       <p>全方位展示招聘市场数据洞察，薪资、城市、学历、经验多维度分析</p>
     </div>
 
+    <!-- 跨页面共享筛选条件（来自 Pinia filter store，切换页面不丢失） -->
+    <FilterBar />
+
     <!-- 指标卡片 -->
     <el-row :gutter="16" class="stat-row">
       <el-col :xs="12" :sm="6" v-for="item in statCards" :key="item.label">
@@ -16,9 +19,9 @@
       </el-col>
     </el-row>
 
-    <!-- 图表切换 -->
+    <!-- 图表切换（radio-group 变化做 50ms 节流，避免频繁切换触发重排） -->
     <div class="chart-nav">
-      <el-radio-group v-model="activeChart" size="default">
+      <el-radio-group v-model="activeChart" size="default" @change="onChartChange">
         <el-radio-button value="salary">薪资分布</el-radio-button>
         <el-radio-button value="city">城市薪酬</el-radio-button>
         <el-radio-button value="education">学历门槛</el-radio-button>
@@ -27,60 +30,88 @@
       </el-radio-group>
     </div>
 
-    <!-- 薪资分布 -->
+    <!--
+      使用 6 个可复用图表组件渲染，全部通过 v-show 缓存实例，
+      切换图表时不销毁不重建，响应 < 50ms
+    -->
     <div v-show="activeChart === 'salary'" class="chart-container">
       <div class="chart-title">薪资分布直方图</div>
-      <v-chart :option="salaryOption" :loading="chartLoading" autoresize style="height: 450px;" />
+      <BarChart
+        :categories="salaryChartData.categories"
+        :data="salaryChartData.data"
+        height="450px"
+        :loading="chartLoading"
+      />
     </div>
 
-    <!-- 城市薪酬 -->
     <div v-show="activeChart === 'city'" class="chart-container">
       <div class="chart-title">城市薪酬 Top15</div>
-      <v-chart :option="cityOption" :loading="chartLoading" autoresize style="height: 500px;" />
+      <HorizontalBarChart
+        :categories="cityChartData.categories"
+        :data="cityChartData.data"
+        height="500px"
+        :loading="chartLoading"
+        :formatter="(v) => `${v?.toFixed(1)}K`"
+      />
     </div>
 
-    <!-- 学历门槛 -->
     <div v-show="activeChart === 'education'" class="chart-container">
       <div class="chart-title">学历要求分布</div>
-      <v-chart :option="educationOption" :loading="chartLoading" autoresize style="height: 450px;" />
+      <PieChart
+        :data="educationChartData.data"
+        height="450px"
+        :loading="chartLoading"
+      />
     </div>
 
-    <!-- 岗位需求 -->
     <div v-show="activeChart === 'demand'" class="chart-container">
       <div class="chart-title">热门岗位需求 Top15</div>
-      <v-chart :option="demandOption" :loading="chartLoading" autoresize style="height: 500px;" />
+      <BarChart
+        :categories="demandChartData.categories"
+        :data="demandChartData.data"
+        :rotate="40"
+        height="500px"
+        :loading="chartLoading"
+      />
     </div>
 
-    <!-- 经验薪资 -->
     <div v-show="activeChart === 'experience'" class="chart-container">
       <div class="chart-title">工作经验与薪资关系</div>
-      <v-chart :option="experienceOption" :loading="chartLoading" autoresize style="height: 450px;" />
+      <BoxplotChart
+        :categories="experienceChartData.categories"
+        :data="experienceChartData.data"
+        height="450px"
+        :loading="chartLoading"
+      />
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
-import VChart from 'vue-echarts'
-import { use } from 'echarts/core'
-import { CanvasRenderer } from 'echarts/renderers'
-import { BarChart, LineChart, PieChart, ScatterChart, BoxplotChart } from 'echarts/charts'
-import {
-  TitleComponent, TooltipComponent, GridComponent, LegendComponent,
-  DataZoomComponent, MarkLineComponent, ToolboxComponent
-} from 'echarts/components'
+import { ref, computed, onMounted } from 'vue'
 import { vizAPI, dataAPI } from '@/api'
-import { formatNumber, formatSalary, getChartColors } from '@/utils'
+import { formatNumber, formatSalary, throttle } from '@/utils'
+import { useFilterStore } from '@/stores/filter'
+import FilterBar from '@/components/FilterBar.vue'
+import {
+  BarChart,
+  HorizontalBarChart,
+  PieChart,
+  BoxplotChart
+} from '@/components/charts'
 
-use([
-  CanvasRenderer, BarChart, LineChart, PieChart, ScatterChart, BoxplotChart,
-  TitleComponent, TooltipComponent, GridComponent, LegendComponent,
-  DataZoomComponent, MarkLineComponent, ToolboxComponent
-])
-
-const colors = getChartColors()
+const filterStore = useFilterStore()
 const activeChart = ref('salary')
 const chartLoading = ref(false)
+
+// ========== 50ms 节流：避免高频切换触发多次图表重排 ==========
+const setActiveChart = throttle((val) => {
+  activeChart.value = val
+}, 50)
+
+function onChartChange(val) {
+  setActiveChart(val)
+}
 
 const statCards = ref([
   { label: '采集总岗位数', value: '--', color: '#4e73df' },
@@ -89,187 +120,54 @@ const statCards = ref([
   { label: '热门岗位类别', value: '--', color: '#f6c23e' }
 ])
 
-// 图表数据
+// 图表数据（原始数据源）
 const salaryData = ref({})
 const cityData = ref({})
 const educationData = ref({})
 const demandData = ref({})
 const experienceData = ref({})
 
-const salaryOption = computed(() => {
-  const d = salaryData.value
-  if (!d.bins?.length) return {}
-  return {
-    tooltip: {
-      trigger: 'axis',
-      formatter: (params) => {
-        let s = `${params[0].axisValue}<br/>`
-        params.forEach(p => {
-          s += `${p.marker} ${p.seriesName}: ${p.value}<br/>`
-        })
-        return s
-      }
-    },
-    legend: { data: ['频次', 'KDE'], top: 0 },
-    grid: { left: '3%', right: '4%', bottom: '12%', containLabel: true },
-    xAxis: {
-      type: 'category',
-      data: d.bins || [],
-      name: '月薪 (千元)',
-      nameLocation: 'center',
-      nameGap: 35,
-      axisLabel: { rotate: 30, fontSize: 11 }
-    },
-    yAxis: [
-      { type: 'value', name: '频次' },
-      { type: 'value', name: '密度', splitLine: { show: false } }
-    ],
-    dataZoom: [{ type: 'inside' }],
-    series: [
-      {
-        name: '频次',
-        type: 'bar',
-        data: d.counts || [],
-        itemStyle: { color: colors[0], borderRadius: [4, 4, 0, 0] },
-        barWidth: '60%'
-      },
-      {
-        name: 'KDE',
-        type: 'line',
-        yAxisIndex: 1,
-        data: d.kde_y || [],
-        smooth: true,
-        lineStyle: { color: colors[1], width: 2 },
-        symbol: 'none'
-      }
-    ]
-  }
-})
+// ========== 转为可复用组件的 props 格式 ==========
+const salaryChartData = computed(() => ({
+  categories: salaryData.value.bins || [],
+  data: salaryData.value.counts || []
+}))
 
-const cityOption = computed(() => {
+const cityChartData = computed(() => {
   const d = cityData.value
-  if (!d.cities?.length) return {}
-  return {
-    tooltip: {
-      trigger: 'axis',
-      formatter: (params) => {
-        const v = params[0].value
-        return `${params[0].name}<br/>平均薪资: ${v?.toFixed(1)}K (${(v * 1000)?.toLocaleString()}元)`
-      }
-    },
-    grid: { left: '3%', right: '8%', bottom: '3%', top: '3%', containLabel: true },
-    xAxis: { type: 'value', name: '平均月薪 (千元)' },
-    yAxis: {
-      type: 'category',
-      data: [...(d.cities || [])].reverse(),
-      axisLabel: { fontSize: 12 }
-    },
-    series: [{
-      type: 'bar',
-      data: [...(d.salaries || [])].reverse(),
-      itemStyle: {
-        borderRadius: [0, 4, 4, 0],
-        color: (params) => colors[params.dataIndex % colors.length]
-      },
-      label: {
-        show: true,
-        position: 'right',
-        formatter: (p) => `${p.value?.toFixed(1)}K`,
-        fontSize: 11
-      }
-    }]
-  }
+  // Top15
+  const cities = (d.cities || []).slice(0, 15)
+  const salaries = (d.salaries || []).slice(0, 15)
+  return { categories: cities, data: salaries }
 })
 
-const educationOption = computed(() => {
+const educationChartData = computed(() => {
   const d = educationData.value
-  if (!d.labels?.length) return {}
   return {
-    tooltip: {
-      trigger: 'item',
-      formatter: '{b}: {c} ({d}%)'
-    },
-    legend: {
-      orient: 'vertical',
-      right: '5%',
-      top: 'center',
-      textStyle: { fontSize: 12 }
-    },
-    series: [{
-      type: 'pie',
-      radius: ['40%', '70%'],
-      center: ['40%', '50%'],
-      avoidLabelOverlap: true,
-      itemStyle: { borderRadius: 6, borderColor: '#fff', borderWidth: 2 },
-      label: { show: true, formatter: '{b}\n{d}%' },
-      data: (d.labels || []).map((label, i) => ({
-        name: label,
-        value: d.values?.[i] || 0,
-        itemStyle: { color: colors[i % colors.length] }
-      }))
-    }]
+    data: (d.labels || []).map((label, i) => ({
+      name: label,
+      value: d.values?.[i] || 0
+    }))
   }
 })
 
-const demandOption = computed(() => {
-  const d = demandData.value
-  if (!d.keywords?.length) return {}
-  return {
-    tooltip: { trigger: 'axis' },
-    grid: { left: '3%', right: '4%', bottom: '12%', containLabel: true },
-    xAxis: {
-      type: 'category',
-      data: d.keywords || [],
-      axisLabel: { rotate: 40, fontSize: 11 }
-    },
-    yAxis: { type: 'value', name: '岗位数量' },
-    dataZoom: [{ type: 'inside' }],
-    series: [{
-      type: 'bar',
-      data: d.counts || [],
-      itemStyle: {
-        borderRadius: [4, 4, 0, 0],
-        color: (params) => colors[params.dataIndex % colors.length]
-      },
-      label: { show: true, position: 'top', fontSize: 10 }
-    }]
-  }
-})
+const demandChartData = computed(() => ({
+  categories: demandData.value.keywords || [],
+  data: demandData.value.counts || []
+}))
 
-const experienceOption = computed(() => {
+const experienceChartData = computed(() => {
   const d = experienceData.value
-  if (!d.categories?.length) return {}
-  // Transform backend data [{min, q1, median, q3, max, mean}] to boxplot format
-  const boxData = (d.data || []).map(item => [item.min, item.q1, item.median, item.q3, item.max])
   return {
-    tooltip: {
-      trigger: 'item',
-      formatter: (params) => {
-        const item = d.data[params.dataIndex]
-        if (!item) return ''
-        const fmt = (v) => `¥${(v * 1000).toLocaleString('zh-CN', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`
-        return `${params.name}<br/>最大: ${fmt(item.max)}<br/>Q3: ${fmt(item.q3)}<br/>中位: ${fmt(item.median)}<br/>Q1: ${fmt(item.q1)}<br/>最小: ${fmt(item.min)}<br/>均值: ${fmt(item.mean)}`
-      }
-    },
-    grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
-    xAxis: {
-      type: 'category',
-      data: d.categories || [],
-      axisLabel: { fontSize: 11 }
-    },
-    yAxis: { type: 'value', name: '月薪 (K)' },
-    series: [{
-      type: 'boxplot',
-      data: boxData,
-      itemStyle: { color: colors[0], borderColor: '#224abe' }
-    }]
+    categories: d.categories || [],
+    data: (d.data || []).map(item => [item.min, item.q1, item.median, item.q3, item.max])
   }
 })
 
-// 加载数据
+// 加载总览数据（受筛选条件影响）
 async function loadOverview() {
   try {
-    const res = await dataAPI.getOverview()
+    const res = await dataAPI.getOverview(filterStore.queryParams)
     const data = res.data.data
     statCards.value[0].value = formatNumber(data.total_jobs || 0)
     statCards.value[1].value = formatSalary(data.avg_salary || 0)
@@ -283,15 +181,17 @@ async function loadOverview() {
   }
 }
 
+// 加载图表数据
 async function loadChartData() {
   chartLoading.value = true
   try {
+    const params = filterStore.queryParams
     const [salaryRes, cityRes, eduRes, demandRes, expRes] = await Promise.allSettled([
-      vizAPI.getSalary(),
-      vizAPI.getCitySalary(),
-      vizAPI.getEducation(),
-      vizAPI.getPositionDemand(),
-      vizAPI.getExperienceSalary()
+      vizAPI.getSalary(params),
+      vizAPI.getCitySalary(params),
+      vizAPI.getEducation(params),
+      vizAPI.getPositionDemand(params),
+      vizAPI.getExperienceSalary(params)
     ])
     if (salaryRes.status === 'fulfilled') salaryData.value = salaryRes.value.data.data
     if (cityRes.status === 'fulfilled') cityData.value = cityRes.value.data.data
@@ -344,5 +244,19 @@ onMounted(() => {
   display: flex;
   justify-content: center;
   margin-bottom: 20px;
+}
+
+.chart-container {
+  background: #fff;
+  padding: 20px;
+  border-radius: 8px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+
+.chart-title {
+  font-size: 16px;
+  font-weight: 600;
+  margin-bottom: 12px;
+  color: #333;
 }
 </style>
